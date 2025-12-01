@@ -5,6 +5,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import tensorflow as tf
 from tensorflow.keras.layers import LSTM, Dense, Dropout, Bidirectional, GRU
+from sklearn.preprocessing import MinMaxScaler, RobustScaler, StandardScaler
 import rnn_model
 import stocks
 import os
@@ -61,6 +62,10 @@ elif data_source == "Upload CSV":
 # Main Content
 df = st.session_state.df
 if df is not None:
+    # Flatten columns if MultiIndex (fix for yfinance)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
     st.subheader("Raw Data")
     st.dataframe(df.tail())
 
@@ -97,17 +102,54 @@ if df is not None:
     
     # Apply preprocessing
     try:
-        # We work on copies to avoid issues if we re-run
-        train_processed = stocks.preprocess(train_df.copy(), scaling_method)
-        test_processed = stocks.preprocess(test_df.copy(), scaling_method)
+        # Prepare data for scaling
+        # Ensure 'Date' is available (it was reset_index'ed earlier)
+        train_dates = pd.to_datetime(train_df['Date'])
+        test_dates = pd.to_datetime(test_df['Date'])
+
+        # Drop Date and Adj Close (if exists)
+        cols_to_drop = ['Date']
+        if 'Adj Close' in train_df.columns:
+            cols_to_drop.append('Adj Close')
+        
+        train_data = train_df.drop(columns=cols_to_drop, errors='ignore')
+        test_data = test_df.drop(columns=cols_to_drop, errors='ignore')
+
+        # Ensure specific column order so we know what index 0 is (Target)
+        # We prioritize 'Open' as the target, but fallback to others if not present
+        target_col = 'Open'
+        if target_col not in train_data.columns:
+            if 'Close' in train_data.columns: target_col = 'Close'
+            else: target_col = train_data.columns[0]
+        
+        # Reorder columns to put target first
+        other_cols = [c for c in train_data.columns if c != target_col]
+        feature_cols = [target_col] + other_cols
+        
+        train_data = train_data[feature_cols]
+        test_data = test_data[feature_cols]
+        
+        st.write(f"Predicting: **{target_col}**")
+        
+        # Scaling
+        scaler_map = {
+            'MinMax': MinMaxScaler(feature_range=(0, 1)),
+            'RobustScaler': RobustScaler(),
+            'Standard': StandardScaler()
+        }
+        scaler = scaler_map[scaling_method]
+        
+        # Fit on TRAIN, Transform on TRAIN and TEST
+        train_scaled = scaler.fit_transform(train_data)
+        test_scaled = scaler.transform(test_data)
         
         st.write("Data processed and scaled.")
         
         # Construct Time Frames
         frame_size = st.sidebar.number_input("Frame Size (Window)", min_value=10, max_value=100, value=64)
         
-        x_train, y_train = stocks.construct_time_frames(train_processed, frame_size)
-        x_test, y_test = stocks.construct_time_frames(test_processed, frame_size)
+        x_train, y_train = stocks.construct_time_frames(train_scaled, frame_size)
+        x_test, y_test = stocks.construct_time_frames(test_scaled, frame_size)
         
         st.write(f"x_train shape: {x_train.shape}, y_train shape: {y_train.shape}")
         
@@ -164,13 +206,30 @@ if df is not None:
                 st.subheader("Predictions")
                 y_predict = model.predict(x_test)
                 
+                # Inverse Transform for Plotting
+                def inverse_transform_target(y_scaled, scaler, n_features):
+                    # Create dummy matrix
+                    dummy = np.zeros((len(y_scaled), n_features))
+                    # Fill target column (0)
+                    dummy[:, 0] = y_scaled.flatten()
+                    # Inverse transform
+                    return scaler.inverse_transform(dummy)[:, 0]
+
+                n_features = train_data.shape[1]
+                real_prices = inverse_transform_target(y_test, scaler, n_features)
+                predicted_prices = inverse_transform_target(y_predict, scaler, n_features)
+                
+                # Align dates with y_test
+                # y_test starts from frame_size
+                plot_dates = test_dates.iloc[frame_size:].values
+                
                 # Plot Predictions
                 fig_pred, ax_pred = plt.subplots(figsize=(10, 4))
-                ax_pred.plot(y_test, color='red', label='Real Stock Price')
-                ax_pred.plot(y_predict, color='blue', label='Predicted Stock Price')
+                ax_pred.plot(plot_dates, real_prices, color='red', label='Real Stock Price')
+                ax_pred.plot(plot_dates, predicted_prices, color='blue', label='Predicted Stock Price')
                 ax_pred.set_title(f'{ticker} Price Prediction')
-                ax_pred.set_xlabel('Time')
-                ax_pred.set_ylabel('Stock Price (Scaled)')
+                ax_pred.set_xlabel('Date')
+                ax_pred.set_ylabel('Stock Price (IDR)')
                 ax_pred.legend()
                 st.pyplot(fig_pred)
                 
